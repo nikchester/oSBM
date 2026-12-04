@@ -2125,32 +2125,69 @@ bool MainInterface::handleDirectionalAimEvent(DirectionalAimEvent const& event) 
 }
 
 List<MainInterface::ActionWheelItem> MainInterface::actionWheelItems() const {
+  static StringList const DefaultLayout = {"inventory", "crafting", "codex", "quests", "collections", "chat", "matterManipulator", "swapHotbar", "deploy", "beamDown"};
+
   List<ActionWheelItem> items;
+  auto addItem = [&](String const& id, Json const& entry) {
+    if (id == "inventory") {
+      items.append({ActionWheelAction::Inventory, {}, "Inventory", m_inventoryWindow->containsNewItems() ? m_config->inventoryImageGlow : m_config->inventoryImage, {}, {}, true});
+    } else if (id == "crafting") {
+      items.append({ActionWheelAction::Crafting, {}, "Crafting", m_config->craftImage, {}, {}, true});
+    } else if (id == "codex") {
+      items.append({ActionWheelAction::Codex, {}, "Codex", m_config->codexImage, {}, {}, true});
+    } else if (id == "quests") {
+      items.append({ActionWheelAction::QuestLog, {}, "Quests", m_config->questLogImage, {}, {}, true});
+    } else if (id == "collections") {
+      items.append({ActionWheelAction::Collections, {}, "Collections", m_config->collectionsImage, {}, {}, true});
+    } else if (id == "chat") {
+      items.append({ActionWheelAction::Chat, {}, "Chat", "/interface/osbm/chaticon.png", {}, {}, true});
+    } else if (id == "matterManipulator") {
+      bool hasMatterManipulator = (bool)m_client->mainPlayer()->inventory()->essentialItem(EssentialItem::BeamAxe);
+      items.append({ActionWheelAction::MatterManipulator, {}, "Matter Manipulator", hasMatterManipulator ? m_config->mmUpgradeImage : m_config->mmUpgradeImageDisabled, {}, {}, hasMatterManipulator});
+    } else if (id == "swapHotbar") {
+      String swapHotbarImage = m_client->mainPlayer()->inventory()->customBarGroup() != 0
+          ? "/interface/actionbar/swapcustombartwo.png"
+          : "/interface/actionbar/swapcustombarone.png";
+      items.append({ActionWheelAction::SwapHotbar, {}, "Swap Hotbar", swapHotbarImage, {}, {}, true, 1.35f});
+    } else if (id == "deploy") {
+      if (m_client->canBeamUp())
+        items.append({ActionWheelAction::Deploy, {}, "Beam Up", m_config->beamUpImage, {}, {}, true});
+      else
+        items.append({ActionWheelAction::Deploy, {}, "Deploy", m_client->canBeamDown(true) ? m_config->deployImage : m_config->deployImageDisabled, {}, {}, m_client->canBeamDown(true)});
+    } else if (id == "beamDown") {
+      if (m_client->canBeamDown())
+        items.append({ActionWheelAction::BeamDown, {}, "Beam Down", m_config->beamDownImage, {}, {}, true});
+    } else if (id.beginsWith("custom:")) {
+      ActionWheelItem item{ActionWheelAction::Custom, {}, entry.getString("label", ""), entry.getString("icon", ""), {}, {}, true};
+      if (item.label.empty())
+        item.label = "Custom";
+      // A missing or broken icon must not take the whole wheel down with it.
+      if (!item.icon.empty() && !Root::singleton().assets()->assetExists(AssetPath::split(item.icon).basePath))
+        item.icon.clear();
+      item.customId = id;
+      items.append(std::move(item));
+    }
+  };
 
-  items.append({ActionWheelAction::Inventory, {}, "Inventory", m_inventoryWindow->containsNewItems() ? m_config->inventoryImageGlow : m_config->inventoryImage, {}, {}, true});
-  items.append({ActionWheelAction::Crafting, {}, "Crafting", m_config->craftImage, {}, {}, true});
-  items.append({ActionWheelAction::Codex, {}, "Codex", m_config->codexImage, {}, {}, true});
-  items.append({ActionWheelAction::QuestLog, {}, "Quests", m_config->questLogImage, {}, {}, true});
-  items.append({ActionWheelAction::Collections, {}, "Collections", m_config->collectionsImage, {}, {}, true});
-  items.append({ActionWheelAction::Chat, {}, "Chat", "/interface/osbm/chaticon.png", {}, {}, true});
-
-  bool hasMatterManipulator = (bool)m_client->mainPlayer()->inventory()->essentialItem(EssentialItem::BeamAxe);
-  items.append({ActionWheelAction::MatterManipulator, {}, "Matter Manipulator", hasMatterManipulator ? m_config->mmUpgradeImage : m_config->mmUpgradeImageDisabled, {}, {}, hasMatterManipulator});
-
-  String swapHotbarImage = m_client->mainPlayer()->inventory()->customBarGroup() != 0
-      ? "/interface/actionbar/swapcustombartwo.png"
-      : "/interface/actionbar/swapcustombarone.png";
-  items.append({ActionWheelAction::SwapHotbar, {}, "Swap Hotbar", swapHotbarImage, {}, {}, true, 1.35f});
-
-  if (m_client->canBeamUp())
-    items.append({ActionWheelAction::Deploy, {}, "Beam Up", m_config->beamUpImage, {}, {}, true});
-  else
-    items.append({ActionWheelAction::Deploy, {}, "Deploy", m_client->canBeamDown(true) ? m_config->deployImage : m_config->deployImageDisabled, {}, {}, m_client->canBeamDown(true)});
-
-  if (m_client->canBeamDown())
-    items.append({ActionWheelAction::BeamDown, {}, "Beam Down", m_config->beamDownImage, {}, {}, true});
+  if (m_actionWheelLayout.isType(Json::Type::Array)) {
+    for (auto const& entry : m_actionWheelLayout.iterateArray()) {
+      if (entry.isType(Json::Type::Object))
+        addItem(entry.getString("id", ""), entry);
+    }
+  } else {
+    for (auto const& id : DefaultLayout)
+      addItem(id, Json());
+  }
 
   return items;
+}
+
+void MainInterface::setActionWheelLayout(Json layout) {
+  m_actionWheelLayout = std::move(layout);
+}
+
+StringList MainInterface::takeActionWheelCustomActivations() {
+  return take(m_actionWheelCustomActivations);
 }
 
 List<MainInterface::ActionWheelItem> MainInterface::inventoryWheelItems() const {
@@ -2224,6 +2261,8 @@ void MainInterface::activateActionWheelSelection() {
 
   if (item.inventoryLocation)
     activateInventoryWheelLocation(*item.inventoryLocation);
+  else if (item.action == ActionWheelAction::Custom)
+    m_actionWheelCustomActivations.append(item.customId);
   else
     activateActionWheelAction(item.action);
 }
@@ -2264,6 +2303,8 @@ void MainInterface::activateActionWheelAction(ActionWheelAction action) {
     case ActionWheelAction::BeamDown:
       if (m_client->canBeamDown())
         warpToOrbitedWorld();
+      break;
+    case ActionWheelAction::Custom:
       break;
   }
 }

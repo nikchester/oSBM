@@ -3,6 +3,7 @@
 #include "StarByteArray.hpp"
 #include "StarFile.hpp"
 #include "StarJsonExtra.hpp"
+#include "StarLexicalCast.hpp"
 #include "StarLogging.hpp"
 #include "StarMemoryUsage.hpp"
 #include "StarRenderer_gles.hpp"
@@ -692,6 +693,116 @@ std::vector<MobileGamepadBinding> gamepadBindingsFromConfig(Json const& config) 
   return bindings;
 }
 
+// Default order matches the wheel MainInterface shipped before it became
+// configurable. "deploy" is the Beam Up / Deploy slot, "beamDown" only shows
+// while the player can beam down.
+StringList actionWheelBuiltinIds() {
+  return {"inventory", "crafting", "codex", "quests", "collections", "chat", "matterManipulator", "swapHotbar", "deploy", "beamDown"};
+}
+
+bool actionWheelEntryIsCustom(MobileActionWheelEntry const& entry) {
+  return entry.id.beginsWith("custom:");
+}
+
+static bool actionWheelActionAllowed(MobileTouchAction const& action) {
+  return action.kind == MobileTouchActionKind::Key
+      || action.kind == MobileTouchActionKind::KeyMacro
+      || action.kind == MobileTouchActionKind::None;
+}
+
+std::vector<MobileActionWheelEntry> defaultActionWheelEntries() {
+  std::vector<MobileActionWheelEntry> entries;
+  for (auto const& id : actionWheelBuiltinIds())
+    entries.push_back(MobileActionWheelEntry{id, true, {}, {}, noneAction()});
+  return entries;
+}
+
+JsonArray jsonFromActionWheelEntries(std::vector<MobileActionWheelEntry> const& entries) {
+  JsonArray out;
+  for (auto const& entry : entries) {
+    JsonObject json{{"id", entry.id}, {"enabled", entry.enabled}};
+    if (actionWheelEntryIsCustom(entry)) {
+      json["label"] = entry.label;
+      json["icon"] = entry.icon;
+      json["action"] = jsonFromTouchAction(entry.action);
+    }
+    out.append(std::move(json));
+  }
+  return out;
+}
+
+std::vector<MobileActionWheelEntry> actionWheelEntriesFromConfig(Json const& config) {
+  // A hand-edited or corrupt value falls back to the default wheel instead of
+  // failing launcher startup.
+  auto saved = config.optQuery("gamepad.actionWheel");
+  if (!saved || !saved->isType(Json::Type::Array))
+    return defaultActionWheelEntries();
+
+  StringList builtinIds = actionWheelBuiltinIds();
+  StringSet seen;
+  std::vector<MobileActionWheelEntry> entries;
+  for (auto const& json : saved->iterateArray()) {
+    if (!json.isType(Json::Type::Object))
+      continue;
+    MobileActionWheelEntry entry;
+    try {
+      entry.id = json.getString("id", "");
+      entry.enabled = json.getBool("enabled", true);
+      if (entry.id.empty() || seen.contains(entry.id))
+        continue;
+
+      if (actionWheelEntryIsCustom(entry)) {
+        entry.label = json.getString("label", "").trim();
+        entry.icon = json.getString("icon", "").trim();
+        entry.action = touchActionFromJson(json.get("action", JsonObject{{"type", "none"}}), noneAction());
+        if (!actionWheelActionAllowed(entry.action))
+          continue;
+      } else if (!builtinIds.contains(entry.id)) {
+        continue;
+      } else {
+        entry.action = noneAction();
+      }
+    } catch (JsonException const&) {
+      continue;
+    }
+
+    seen.add(entry.id);
+    entries.push_back(std::move(entry));
+  }
+
+  // Built-ins can be hidden but not deleted, so one missing from the saved
+  // list (an older config, or one added in a later version) comes back enabled.
+  for (auto const& id : builtinIds) {
+    if (!seen.contains(id))
+      entries.push_back(MobileActionWheelEntry{id, true, {}, {}, noneAction()});
+  }
+  return entries;
+}
+
+JsonArray actionWheelLayoutFromEntries(std::vector<MobileActionWheelEntry> const& entries) {
+  JsonArray layout;
+  for (auto const& entry : entries) {
+    if (!entry.enabled)
+      continue;
+    if (actionWheelEntryIsCustom(entry))
+      layout.append(JsonObject{{"id", entry.id}, {"label", entry.label}, {"icon", entry.icon}});
+    else
+      layout.append(JsonObject{{"id", entry.id}});
+  }
+  return layout;
+}
+
+String nextActionWheelCustomId(std::vector<MobileActionWheelEntry> const& entries) {
+  unsigned next = 1;
+  for (auto const& entry : entries) {
+    if (!actionWheelEntryIsCustom(entry))
+      continue;
+    if (auto n = maybeLexicalCast<unsigned>(entry.id.substr(7)))
+      next = std::max(next, *n + 1);
+  }
+  return strf("custom:{}", next);
+}
+
 class MobileTouchInputAdapter::Impl {
 public:
   explicit Impl(Vec2U* windowSize, Vec2U* renderCanvasSize = nullptr, float* displayScale = nullptr, SafeAreaInsets* safeArea = nullptr)
@@ -838,6 +949,13 @@ public:
       releaseFinger(finger, pos);
 
     return true;
+  }
+
+  void triggerActionWheelAction(MobileTouchAction const& action) {
+    if (!overlayEnabled())
+      return;
+    if (action.kind == MobileTouchActionKind::Key || action.kind == MobileTouchActionKind::KeyMacro)
+      startPulsedAction(action, "touch:actionWheelItem");
   }
 
   void cancelAll() {
@@ -2394,6 +2512,13 @@ public:
     m_rightStick = {};
   }
 
+  void triggerActionWheelAction(MobileTouchAction const& action) {
+    if (!m_config.enabled)
+      return;
+    if (action.kind == MobileTouchActionKind::Key || action.kind == MobileTouchActionKind::KeyMacro)
+      startPulsedAction(action, "gamepad:actionWheelItem");
+  }
+
 private:
   struct ActiveButton {
     MobileTouchAction action;
@@ -2849,6 +2974,7 @@ bool MobileTouchInputAdapter::gyroSensorRequested() const { return m_impl->gyroS
 void MobileTouchInputAdapter::setGyroInput(std::array<float, 3> const& data, bool hasData, SDL_DisplayOrientation orientation) { m_impl->setGyroInput(data, hasData, orientation); }
 bool MobileTouchInputAdapter::processSdlEvent(SDL_Event const& event) { return m_impl->processSdlEvent(event); }
 void MobileTouchInputAdapter::cancelAll() { m_impl->cancelAll(); }
+void MobileTouchInputAdapter::triggerActionWheelAction(MobileTouchAction const& action) { m_impl->triggerActionWheelAction(action); }
 void MobileTouchInputAdapter::drawOverlay(float fps) { m_impl->drawOverlay(fps); }
 void MobileTouchInputAdapter::setGameplayActive(bool active) { m_impl->setGameplayActive(active); }
 bool MobileTouchInputAdapter::overlayEnabled() const { return m_impl->overlayEnabled(); }
@@ -2864,6 +2990,7 @@ void MobileGamepadInputAdapter::beginFrame() { m_impl->beginFrame(); }
 void MobileGamepadInputAdapter::endFrame() { m_impl->endFrame(); }
 void MobileGamepadInputAdapter::appendGeneratedEvents(List<InputEvent>& outEvents) { m_impl->appendGeneratedEvents(outEvents); }
 bool MobileGamepadInputAdapter::processInputEvent(InputEvent const& event, List<InputEvent>& passthroughEvents) { return m_impl->processInputEvent(event, passthroughEvents); }
+void MobileGamepadInputAdapter::triggerActionWheelAction(MobileTouchAction const& action) { m_impl->triggerActionWheelAction(action); }
 void MobileGamepadInputAdapter::cancelAll() { m_impl->cancelAll(); }
 
 

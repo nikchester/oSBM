@@ -171,6 +171,28 @@ struct MobileGamepadBinding {
   MobileTouchPressMode pressMode = MobileTouchPressMode::SinglePress;
 };
 
+// One Action Wheel item, persisted as gamepad.actionWheel in the launcher
+// config. Built-in items (see actionWheelBuiltinIds) can only be enabled,
+// disabled and reordered; their label, icon and behavior stay in
+// MainInterface. Custom items carry a "custom:<n>" id plus their own label,
+// optional icon asset path and a Key / KeyMacro action.
+struct MobileActionWheelEntry {
+  String id;
+  bool enabled = true;
+  String label;
+  String icon;
+  MobileTouchAction action;
+};
+
+StringList actionWheelBuiltinIds();
+bool actionWheelEntryIsCustom(MobileActionWheelEntry const& entry);
+std::vector<MobileActionWheelEntry> defaultActionWheelEntries();
+JsonArray jsonFromActionWheelEntries(std::vector<MobileActionWheelEntry> const& entries);
+std::vector<MobileActionWheelEntry> actionWheelEntriesFromConfig(Json const& config);
+// The enabled items in wheel order, in the form MainInterface::setActionWheelLayout reads.
+JsonArray actionWheelLayoutFromEntries(std::vector<MobileActionWheelEntry> const& entries);
+String nextActionWheelCustomId(std::vector<MobileActionWheelEntry> const& entries);
+
 
 String keysName(List<Key> const& keys);
 String actionName(MobileTouchAction const& action);
@@ -235,6 +257,8 @@ public:
   void setGyroInput(std::array<float, 3> const& data, bool hasData, SDL_DisplayOrientation orientation);
   bool processSdlEvent(SDL_Event const& event);
   void cancelAll();
+  // See MobileGamepadInputAdapter::triggerActionWheelAction.
+  void triggerActionWheelAction(MobileTouchAction const& action);
   void drawOverlay(float fps);
   bool overlayEnabled() const;
 
@@ -254,6 +278,8 @@ public:
   void endFrame();
   void appendGeneratedEvents(List<InputEvent>& outEvents);
   bool processInputEvent(InputEvent const& event, List<InputEvent>& passthroughEvents);
+  // Plays a custom Action Wheel item's Key / KeyMacro action as a single press.
+  void triggerActionWheelAction(MobileTouchAction const& action);
   void cancelAll();
 
 private:
