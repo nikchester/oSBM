@@ -127,6 +127,14 @@ public:
   bool hudVisible() const;
   void setHudVisible(bool visible = true);
 
+  // Ordered Action Wheel items from the mobile launcher: objects with an "id"
+  // (a built-in id such as "inventory" or "deploy", or "custom:<n>") and, for
+  // custom items, "label" and "icon". Null keeps the built-in default wheel.
+  void setActionWheelLayout(Json layout);
+  // Ids of custom Action Wheel items confirmed since the last call; the host
+  // plays their configured key or macro.
+  StringList takeActionWheelCustomActivations();
+
   void warpToOrbitedWorld(bool deploy = false);
   void warpToOwnShip();
   void warpTo(WarpAction const& warpAction);
@@ -157,7 +165,8 @@ private:
     MatterManipulator,
     SwapHotbar,
     Deploy,
-    BeamDown
+    BeamDown,
+    Custom
   };
 
   struct ActionWheelItem {
@@ -169,6 +178,7 @@ private:
     ItemPtr secondaryItem;
     bool enabled = true;
     float iconScale = 1.0f;
+    String customId;
   };
 
   PanePtr createEscapeDialog();
@@ -296,6 +306,8 @@ private:
   ActionWheelType m_actionWheelType = ActionWheelType::Actions;
   Maybe<size_t> m_actionWheelSelection;
   Vec2F m_actionWheelDirection;
+  Json m_actionWheelLayout;
+  StringList m_actionWheelCustomActivations;
   bool m_mobileDirectionalAimActive = false;
 
   String m_lastCommand;

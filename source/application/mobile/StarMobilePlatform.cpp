@@ -200,6 +200,24 @@ void setMobileInterfaceState(bool obstructed, unsigned hotbarGroup, bool facingL
   g_mobileFacingLeft.store(facingLeft, std::memory_order_relaxed);
 }
 
+// Action Wheel layout handed to MainInterface when it is created, and the
+// custom items it confirmed for the host to play on the next input frame.
+std::mutex g_mobileActionWheelMutex;
+Json g_mobileActionWheelLayout;
+StringList g_mobileActionWheelTriggers;
+Json mobileActionWheelLayout() {
+  std::lock_guard<std::mutex> lock(g_mobileActionWheelMutex);
+  return g_mobileActionWheelLayout;
+}
+void triggerMobileActionWheelItems(StringList const& ids) {
+  std::lock_guard<std::mutex> lock(g_mobileActionWheelMutex);
+  g_mobileActionWheelTriggers.appendAll(ids);
+}
+StringList takeMobileActionWheelTriggers() {
+  std::lock_guard<std::mutex> lock(g_mobileActionWheelMutex);
+  return take(g_mobileActionWheelTriggers);
+}
+
 String getMobileStartupStatus();
 void setMobileStartupStatus(String const& status);
 
@@ -304,6 +322,12 @@ struct LauncherState {
   std::vector<MobileTouchElement> touchElements;
   MobileGamepadConfig gamepadConfig;
   std::vector<MobileGamepadBinding> gamepadBindings;
+  std::vector<MobileActionWheelEntry> actionWheelEntries;
+  // Custom Action Wheel item whose label/icon/action editor is expanded.
+  String actionWheelEditId;
+  String actionWheelBufferId;
+  char actionWheelLabelBuffer[64] = {};
+  char actionWheelIconBuffer[256] = {};
   bool touchManagerOpen = false;
   bool gamepadManagerOpen = false;
   bool touchPreviewOpen = false;
@@ -1484,6 +1508,7 @@ private:
     // MobileTouchConfig::joystickAimCursorEnabled.
     state.gamepadConfig.joystickAimCursorEnabled = state.touchConfig.joystickAimCursorEnabled;
     state.gamepadBindings = gamepadBindingsFromConfig(config);
+    state.actionWheelEntries = actionWheelEntriesFromConfig(config);
 
     state.canLaunch = File::isFile(state.packedPakPath);
     state.lastStatus = state.canLaunch ? launcherText("status.packedPakReady", "Using existing packed.pak") : launcherText("status.packedPakMissing", "Please import packed.pak");
@@ -2666,6 +2691,122 @@ private:
     }
   }
 
+  // Launcher-side names for the built-in items; the in-game wheel labels live
+  // in MainInterface::actionWheelItems.
+  String actionWheelEntryName(MobileActionWheelEntry const& entry) const {
+    if (actionWheelEntryIsCustom(entry))
+      return entry.label.empty() ? launcherText("actionWheel.customDefaultLabel", "Custom") : entry.label;
+    if (entry.id == "inventory")
+      return launcherText("actionWheel.item.inventory", "Inventory");
+    if (entry.id == "crafting")
+      return launcherText("actionWheel.item.crafting", "Crafting");
+    if (entry.id == "codex")
+      return launcherText("actionWheel.item.codex", "Codex");
+    if (entry.id == "quests")
+      return launcherText("actionWheel.item.quests", "Quests");
+    if (entry.id == "collections")
+      return launcherText("actionWheel.item.collections", "Collections");
+    if (entry.id == "chat")
+      return launcherText("actionWheel.item.chat", "Chat");
+    if (entry.id == "matterManipulator")
+      return launcherText("actionWheel.item.matterManipulator", "Matter Manipulator");
+    if (entry.id == "swapHotbar")
+      return launcherText("actionWheel.item.swapHotbar", "Swap Hotbar");
+    if (entry.id == "deploy")
+      return launcherText("actionWheel.item.deploy", "Beam Up / Deploy");
+    if (entry.id == "beamDown")
+      return launcherText("actionWheel.item.beamDown", "Beam Down (when available)");
+    return entry.id;
+  }
+
+  // Custom wheel items only press keys: single keys from the usual choices,
+  // or a macro from the macro editor.
+  std::vector<pair<String, MobileTouchAction>> actionWheelActionChoices() const {
+    std::vector<pair<String, MobileTouchAction>> choices;
+    for (auto const& choice : touchActionChoices()) {
+      if (choice.second.kind == MobileTouchActionKind::Key || choice.second.kind == MobileTouchActionKind::None)
+        choices.push_back(choice);
+    }
+    return choices;
+  }
+
+  void renderActionWheelSettings(LauncherState& state) {
+    if (!ImGui::CollapsingHeader(launcherText("actionWheel.title", "Action Wheel").utf8Ptr()))
+      return;
+    ImGui::TextWrapped("%s", launcherText("actionWheel.hint", "Choose which items the Action Wheel shows and their order. The first item is at the top, the rest follow clockwise.").utf8Ptr());
+
+    auto& entries = state.actionWheelEntries;
+    int removeIndex = -1, moveUpIndex = -1, moveDownIndex = -1;
+    for (int i = 0; i < (int)entries.size(); ++i) {
+      auto& entry = entries[i];
+      bool custom = actionWheelEntryIsCustom(entry);
+      ImGui::PushID(entry.id.utf8Ptr());
+      ImGui::Checkbox("##enabled", &entry.enabled);
+      ImGui::SameLine();
+      ImGui::TextUnformatted(actionWheelEntryName(entry).utf8Ptr());
+      float rowRight = ImGui::GetWindowContentRegionMax().x;
+      float btnW = ImGui::GetFrameHeight();
+      int buttons = custom ? 4 : 2;
+      ImGui::SameLine(std::max(ImGui::GetCursorPosX(), rowRight - btnW * buttons - ImGui::GetStyle().ItemSpacing.x * (buttons - 1)));
+      ImGui::BeginDisabled(i == 0);
+      if (ImGui::Button("^", ImVec2(btnW, 0.0f)))
+        moveUpIndex = i;
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      ImGui::BeginDisabled(i == (int)entries.size() - 1);
+      if (ImGui::Button("v", ImVec2(btnW, 0.0f)))
+        moveDownIndex = i;
+      ImGui::EndDisabled();
+      if (custom) {
+        ImGui::SameLine();
+        if (ImGui::Button("...", ImVec2(btnW, 0.0f)))
+          state.actionWheelEditId = state.actionWheelEditId == entry.id ? String() : entry.id;
+        ImGui::SameLine();
+        if (ImGui::Button("x", ImVec2(btnW, 0.0f)))
+          removeIndex = i;
+      }
+
+      if (custom && state.actionWheelEditId == entry.id) {
+        ImGui::Indent();
+        if (state.actionWheelBufferId != entry.id) {
+          state.actionWheelBufferId = entry.id;
+          std::snprintf(state.actionWheelLabelBuffer, sizeof(state.actionWheelLabelBuffer), "%s", entry.label.utf8Ptr());
+          std::snprintf(state.actionWheelIconBuffer, sizeof(state.actionWheelIconBuffer), "%s", entry.icon.utf8Ptr());
+        }
+        if (ImGui::InputText(launcherText("actionWheel.label", "Label").utf8Ptr(), state.actionWheelLabelBuffer, sizeof(state.actionWheelLabelBuffer)))
+          entry.label = String(state.actionWheelLabelBuffer).trim();
+        if (ImGui::InputText(launcherText("actionWheel.icon", "Icon (asset path, optional)").utf8Ptr(), state.actionWheelIconBuffer, sizeof(state.actionWheelIconBuffer)))
+          entry.icon = String(state.actionWheelIconBuffer).trim();
+        renderActionCombo(state, launcherText("touchManager.interaction", "Interaction").utf8Ptr(), entry.action, String("actionWheel:") + entry.id, actionWheelActionChoices());
+        ImGui::Unindent();
+      }
+      ImGui::PopID();
+    }
+    if (moveUpIndex > 0)
+      std::swap(entries[moveUpIndex], entries[moveUpIndex - 1]);
+    if (moveDownIndex >= 0 && moveDownIndex < (int)entries.size() - 1)
+      std::swap(entries[moveDownIndex], entries[moveDownIndex + 1]);
+    if (removeIndex >= 0) {
+      // Ids can be reused by the next added item, so drop its editor buffers too.
+      if (state.actionWheelEditId == entries[removeIndex].id)
+        state.actionWheelEditId.clear();
+      state.actionWheelBufferId.clear();
+      entries.erase(entries.begin() + removeIndex);
+    }
+
+    if (ImGui::Button(launcherText("actionWheel.addCustom", "Add custom item").utf8Ptr())) {
+      MobileActionWheelEntry entry{nextActionWheelCustomId(entries), true, launcherText("actionWheel.customDefaultLabel", "Custom"), {}, noneAction()};
+      state.actionWheelEditId = entry.id;
+      entries.push_back(std::move(entry));
+    }
+    sameLineIfNextFits(imguiButtonWidth(launcherText("actionWheel.reset", "Reset to default").utf8Ptr()));
+    if (ImGui::Button(launcherText("actionWheel.reset", "Reset to default").utf8Ptr())) {
+      entries = defaultActionWheelEntries();
+      state.actionWheelEditId.clear();
+      state.actionWheelBufferId.clear();
+    }
+  }
+
   void renderGamepadManager(LauncherState& state) {
     ImGui::TextUnformatted(launcherText("gamepadManager.title", "Gamepad Controls").utf8Ptr());
     ImGui::Separator();
@@ -2690,6 +2831,9 @@ private:
 
     ImGui::Separator();
     renderGamepadButtonBindings(state);
+
+    ImGui::Separator();
+    renderActionWheelSettings(state);
 
     ImGui::EndChild();
   }
@@ -4163,7 +4307,8 @@ private:
         {"triggerThreshold", state.gamepadConfig.triggerThreshold},
         {"leftStick", jsonFromGamepadStick(state.gamepadConfig.leftStick)},
         {"rightStick", jsonFromGamepadStick(state.gamepadConfig.rightStick)},
-        {"bindings", jsonFromGamepadBindings(state.gamepadBindings)}
+        {"bindings", jsonFromGamepadBindings(state.gamepadBindings)},
+        {"actionWheel", jsonFromActionWheelEntries(state.actionWheelEntries)}
       }}
     };
 
@@ -4426,6 +4571,10 @@ private:
         gamepadConfig.joystickAimCursorEnabled = touch.joystickAimCursorEnabled;
         m_gamepadAdapter->setConfig(gamepadConfig);
         m_gamepadAdapter->setBindings(gamepadBindingsFromConfig(cfg));
+        m_actionWheelEntries = actionWheelEntriesFromConfig(cfg);
+        m_actionWheelUsesGamepad = gamepadConfig.enabled;
+        std::lock_guard<std::mutex> lock(g_mobileActionWheelMutex);
+        g_mobileActionWheelLayout = actionWheelLayoutFromEntries(m_actionWheelEntries);
       }
 
       if (m_softQuitRequested || m_quitRequested) {
@@ -5028,6 +5177,17 @@ private:
     syncWindowMetrics(true);
 
     updateGyroInput();
+    for (auto const& id : takeMobileActionWheelTriggers()) {
+      for (auto const& entry : m_actionWheelEntries) {
+        if (entry.id != id || !entry.enabled)
+          continue;
+        if (m_gamepadAdapter && m_actionWheelUsesGamepad)
+          m_gamepadAdapter->triggerActionWheelAction(entry.action);
+        else
+          m_touchAdapter->triggerActionWheelAction(entry.action);
+        break;
+      }
+    }
     m_touchAdapter->endFrame();
     m_touchAdapter->appendGeneratedEvents(events);
     if (m_gamepadAdapter) {
@@ -5618,6 +5778,8 @@ private:
   MobilePlatformServicesUPtr m_platformServices;
   unique_ptr<MobileTouchInputAdapter> m_touchAdapter;
   unique_ptr<MobileGamepadInputAdapter> m_gamepadAdapter;
+  std::vector<MobileActionWheelEntry> m_actionWheelEntries;
+  bool m_actionWheelUsesGamepad = true;
   bool m_launcherTouchActive = false;
   uint64_t m_launcherTouchFinger = 0;
   ImVec2 m_launcherTouchLastPos = ImVec2(0.0f, 0.0f);
