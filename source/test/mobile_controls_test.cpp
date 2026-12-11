@@ -548,3 +548,141 @@ TEST(MobileControls, BodyTechKeepsTapEdgesOnSeparateSlowFramesAndStopsForWindows
   events.clear(); d.adapter.appendGeneratedEvents(events);
   EXPECT_TRUE(events.empty());
 }
+
+TEST(MobileControls, ActionWheelDefaultsMatchBuiltInWheel) {
+  StringList ids = {"inventory", "crafting", "codex", "quests", "collections", "chat", "matterManipulator", "swapHotbar", "deploy", "beamDown"};
+  EXPECT_EQ(ids, actionWheelBuiltinIds());
+  for (Json config : {Json(JsonObject{}), Json(JsonObject{{"gamepad", JsonObject{{"actionWheel", "broken"}}}})}) {
+    auto entries = actionWheelEntriesFromConfig(config);
+    ASSERT_EQ(ids.size(), entries.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      EXPECT_EQ(ids[i], entries[i].id);
+      EXPECT_TRUE(entries[i].enabled);
+      EXPECT_FALSE(actionWheelEntryIsCustom(entries[i]));
+    }
+    auto layout = actionWheelLayoutFromEntries(entries);
+    ASSERT_EQ(ids.size(), layout.size());
+    for (size_t i = 0; i < ids.size(); ++i)
+      EXPECT_EQ(Json(JsonObject{{"id", ids[i]}}), layout[i]);
+  }
+}
+
+TEST(MobileControls, ActionWheelConfigRoundTripsOrderToggleAndCustomItems) {
+  auto entries = defaultActionWheelEntries();
+  std::swap(entries[0], entries[2]);
+  entries[1].enabled = false;
+  entries.push_back(MobileActionWheelEntry{nextActionWheelCustomId(entries), true, "Light", "/interface/osbm/chaticon.png", keyAction(Key::Y)});
+  entries.insert(entries.begin(), MobileActionWheelEntry{nextActionWheelCustomId(entries), true, "Emote", "", macroAction({Key::Return, Key::Slash, Key::Return}, true)});
+  EXPECT_EQ("custom:1", entries.back().id);
+  EXPECT_EQ("custom:2", entries.front().id);
+  EXPECT_EQ("custom:3", nextActionWheelCustomId(entries));
+
+  Json config = JsonObject{{"gamepad", JsonObject{{"actionWheel", jsonFromActionWheelEntries(entries)}}}};
+  auto loaded = actionWheelEntriesFromConfig(Json::parseJson(config.printJson()));
+  ASSERT_EQ(entries.size(), loaded.size());
+  for (size_t i = 0; i < entries.size(); ++i) {
+    EXPECT_EQ(entries[i].id, loaded[i].id);
+    EXPECT_EQ(entries[i].enabled, loaded[i].enabled);
+    EXPECT_EQ(entries[i].label, loaded[i].label);
+    EXPECT_EQ(entries[i].icon, loaded[i].icon);
+    EXPECT_EQ(jsonFromTouchAction(entries[i].action), jsonFromTouchAction(loaded[i].action));
+  }
+
+  auto layout = actionWheelLayoutFromEntries(loaded);
+  ASSERT_EQ(entries.size() - 1, layout.size());
+  EXPECT_EQ(Json(JsonObject{{"id", "custom:2"}, {"label", "Emote"}, {"icon", ""}}), layout[0]);
+  EXPECT_EQ("codex", layout[1].getString("id"));
+  EXPECT_EQ("inventory", layout[2].getString("id"));
+  for (auto const& item : layout)
+    EXPECT_NE("crafting", item.getString("id"));
+  EXPECT_EQ("Light", layout.last().getString("label"));
+}
+
+TEST(MobileControls, ActionWheelConfigDropsInvalidEntriesAndRestoresBuiltIns) {
+  Json saved = JsonArray{
+    JsonObject{{"id", "chat"}, {"enabled", false}},
+    JsonObject{{"id", "chat"}, {"enabled", true}},
+    JsonObject{{"id", "teleporter"}},
+    JsonObject{{"id", "custom:4"}, {"label", "Click"}, {"action", JsonObject{{"type", "mouse"}, {"button", "Left"}}}},
+    JsonObject{{"id", 7}},
+    JsonObject{{"id", "codex"}, {"enabled", "yes"}},
+    JsonObject{{"id", "custom:5"}, {"label", "  Inv  "}, {"action", JsonObject{{"type", "key"}, {"key", "I"}}}},
+    "not an object"
+  };
+  auto entries = actionWheelEntriesFromConfig(JsonObject{{"gamepad", JsonObject{{"actionWheel", saved}}}});
+  ASSERT_EQ(actionWheelBuiltinIds().size() + 1, entries.size());
+  EXPECT_EQ("chat", entries[0].id);
+  EXPECT_FALSE(entries[0].enabled);
+  EXPECT_EQ("custom:5", entries[1].id);
+  EXPECT_EQ("Inv", entries[1].label);
+  EXPECT_EQ(MobileTouchActionKind::Key, entries[1].action.kind);
+  EXPECT_EQ(Key::I, entries[1].action.key);
+  EXPECT_EQ("inventory", entries[2].id);
+  EXPECT_TRUE(entries[2].enabled);
+  EXPECT_EQ("beamDown", entries.back().id);
+  EXPECT_EQ("custom:6", nextActionWheelCustomId(entries));
+
+  // Every item switched off leaves an empty wheel rather than the defaults.
+  JsonArray allOff;
+  for (auto const& id : actionWheelBuiltinIds())
+    allOff.append(JsonObject{{"id", id}, {"enabled", false}});
+  EXPECT_TRUE(actionWheelLayoutFromEntries(actionWheelEntriesFromConfig(JsonObject{{"gamepad", JsonObject{{"actionWheel", allOff}}}})).empty());
+}
+
+TEST(MobileControls, ActionWheelCustomItemsPlayKeysAndMacrosOnGamepad) {
+  Vec2U size{1000, 500};
+  MobileGamepadInputAdapter adapter(&size);
+  auto frame = [&]() {
+    adapter.beginFrame();
+    adapter.endFrame();
+    List<InputEvent> events;
+    adapter.appendGeneratedEvents(events);
+    return events;
+  };
+
+  adapter.beginFrame();
+  adapter.triggerActionWheelAction(keyAction(Key::Y));
+  adapter.endFrame();
+  List<InputEvent> events;
+  adapter.appendGeneratedEvents(events);
+  ASSERT_EQ(1u, events.size());
+  ASSERT_TRUE(events[0].is<KeyDownEvent>());
+  EXPECT_EQ(Key::Y, events[0].get<KeyDownEvent>().key);
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  events = frame();
+  ASSERT_EQ(1u, events.size());
+  ASSERT_TRUE(events[0].is<KeyUpEvent>());
+  EXPECT_EQ(Key::Y, events[0].get<KeyUpEvent>().key);
+
+  adapter.beginFrame();
+  adapter.triggerActionWheelAction(macroAction({Key::Return, Key::Slash}, true));
+  adapter.endFrame();
+  List<Key> pressed;
+  unsigned released = 0;
+  for (unsigned i = 0; i < 20 && released < 2; ++i) {
+    if (i > 0)
+      events = frame();
+    else {
+      events.clear();
+      adapter.appendGeneratedEvents(events);
+    }
+    for (auto const& event : events) {
+      if (auto down = event.ptr<KeyDownEvent>())
+        pressed.append(down->key);
+      if (event.is<KeyUpEvent>())
+        ++released;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  EXPECT_EQ(List<Key>({Key::Return, Key::Slash}), pressed);
+  EXPECT_EQ(2u, released);
+
+  // Only key presses are allowed from the wheel.
+  adapter.beginFrame();
+  adapter.triggerActionWheelAction(mouseAction(MouseButton::Left));
+  adapter.triggerActionWheelAction(noneAction());
+  adapter.endFrame();
+  events.clear();
+  adapter.appendGeneratedEvents(events);
+  EXPECT_TRUE(events.empty());
+}

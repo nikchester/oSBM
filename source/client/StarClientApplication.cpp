@@ -73,6 +73,8 @@ void setMobileStartupStatus(String const& status);
 void setMobileGameplayActive(bool active);
 int takeMobileHudVisibilityRequest();
 void setMobileInterfaceState(bool obstructed, unsigned hotbarGroup, bool facingLeft);
+Json mobileActionWheelLayout();
+void triggerMobileActionWheelItems(StringList const& ids);
 #endif
 
 #if defined(STAR_PLATFORM_MOBILE) && !defined(STAR_SYSTEM_SWITCH)
@@ -1373,6 +1375,9 @@ void ClientApplication::changeState(MainAppState newState) {
 
     m_universeClient->restartLua();
     m_mainInterface = make_shared<MainInterface>(m_universeClient, m_worldPainter, m_cinematicOverlay);
+#ifdef STAR_PLATFORM_MOBILE
+    m_mainInterface->setActionWheelLayout(mobileActionWheelLayout());
+#endif
     m_universeClient->setLuaCallbacks("interface", LuaBindings::makeInterfaceCallbacks(m_mainInterface.get()));
     m_universeClient->setLuaCallbacks("chat", LuaBindings::makeChatCallbacks(m_mainInterface.get(), m_universeClient.get()));
     m_universeClient->setLuaCallbacks("celestial", LuaBindings::makeCelestialCallbacks(m_universeClient.get()));
@@ -2221,6 +2226,8 @@ void ClientApplication::updateRunning(float dt) {
     if (int visibility = takeMobileHudVisibilityRequest())
       m_mainInterface->setHudVisible(visibility > 0);
     setMobileInterfaceState(m_mainInterface->windowsOpen() || m_mainInterface->escapeDialogOpen(), m_player->inventory()->customBarGroup(), m_player->facingDirection() == Direction::Left);
+    if (auto ids = m_mainInterface->takeActionWheelCustomActivations(); !ids.empty())
+      triggerMobileActionWheelItems(ids);
 #endif
     bool inputActive = m_mainInterface->textInputActive();
 #ifdef STAR_SYSTEM_SWITCH
